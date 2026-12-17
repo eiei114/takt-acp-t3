@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+// takt-acp-t3: TAKT as an ACP agent for T3 Code, without modifying TAKT.
+//
+// It loads the installed TAKT and runs its ACP core with what T3 needs on top:
+// the slash command list, session config options (interaction mode, workflow,
+// /go action, model, effort), /tasks /workflow /interaction /tell /requeue
+// /retry /issue /accept /replay /cancel /provider /model /effort, pasted
+// images, session resume (session/resume and session/load), workflow progress
+// and plan updates, and no client MCP servers (TAKT stops a run when a step's
+// provider cannot use them). See takt-acp-t3-agent.mjs for each feature.
+// TAKT's terminal prompts are swapped at load time for questions to the client
+// (see takt-acp-t3-hooks.mjs); TAKT's files are never changed.
+//
+// If the installed TAKT does not have the internals this relies on, it falls
+// back to running `takt-acp` as is, with only the MCP servers removed. A single
+// feature whose internal moved is reported unavailable on its own.
+//
+//   takt-acp-t3 --self-check
+//     Loads TAKT the same way (hooks, core modules, each command's modules)
+//     without starting the protocol, prints one JSON line
+//       {ok, taktRoot, taktVersion, core, shims, commands, features, errors}
+//     and exits 0 when the core works, 1 otherwise.
+//
+// Environment:
+//   TAKT_ROOT          TAKT package directory (default: found from takt-acp on PATH)
+//   TAKT_ACP_COMMAND   command for the fallback (default: takt-acp)
+//   TAKT_ACP_T3_TRACE  file to append every client message to (debugging)
+//   TAKT_ACP_T3_HOME   where chat sessions are saved for resume
+//                      (default: ~/.takt-acp-t3)
+//
+// Register in T3 Code as an ACP provider instance whose command runs this file
+// (see README.md).
+import { spawn } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { appendFileSync, realpathSync } from "node:fs";
+import { register } from "node:module";
+import { join } from "node:path";
+import { Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
+import { findTaktPackage } from "../lib/find-executable.mjs";
+
+// --- stdout is for protocol messages only --------------------------------
+// Terminal output from TAKT helpers or provider extensions loaded in-process
+// would otherwise land between JSON-RPC lines.
+const writeToStdout = process.stdout.write.bind(process.stdout);
+const protocolOutput = new Writable({
+  write(chunk, encoding, callback) {
+    writeToStdout(chunk, encoding, callback);
+  },
+});
+process.stdout.write = process.stderr.write.bind(process.stderr);
+
+// Shared with the prompt shims through a global, so both see one store.
+globalThis[Symbol.for("takt-acp-t3.promptHandler")] ??= new AsyncLocalStorage();
+
+const traceFile = process.env.TAKT_ACP_T3_TRACE;
+export function trace(line) {
+  if (!traceFile) return;
+  try {
+    appendFileSync(traceFile, `${line}\n`);
+  } catch {
+    // Tracing is best effort.
+  }
+}
+
+function findTaktRoot() {
+  // takt-acp → <root>/dist/app/acp/index.js
+  const root = findTaktPackage(join("dist", "app", "acp", "agent.js"), { command: "takt-acp" });
+  if (root !== null) return root;
+  throw new Error("cannot find the TAKT package: set TAKT_ROOT or put takt-acp on PATH");
+}
+
+async function runSelfCheck() {
+  let result = { ok: false, taktRoot: null, taktVersion: null, core: false, shims: {}, commands: {}, features: {}, errors: [] };
+  try {
+    const taktRoot = findTaktRoot();
+    const distUrl = `${pathToFileURL(realpathSync(join(taktRoot, "dist"))).href}/`;
+    register("./takt-acp-t3-hooks.mjs", import.meta.url, { data: { distUrl } });
+    const { selfCheck } = await import("./takt-acp-t3-agent.mjs");
+    result = await selfCheck({ taktRoot, distUrl });
+  } catch (error) {
+    result.errors.push(error instanceof Error ? error.message : String(error));
+  }
+  writeToStdout(`${JSON.stringify(result)}\n`, () => process.exit(result.ok ? 0 : 1));
+}
+
+async function main() {
+  if (process.argv.includes("--self-check")) return runSelfCheck();
+  let taktRoot;
+  try {
+    taktRoot = findTaktRoot();
+    const distUrl = `${pathToFileURL(realpathSync(join(taktRoot, "dist"))).href}/`;
+    register("./takt-acp-t3-hooks.mjs", import.meta.url, { data: { distUrl } });
+    const { startAgent } = await import("./takt-acp-t3-agent.mjs");
+    await startAgent({ taktRoot, distUrl, protocolOutput, trace });
+  } catch (error) {
+    process.stderr.write(`takt-acp-t3: falling back to plain takt-acp: ${error instanceof Error ? error.stack : String(error)}\n`);
+    passthrough();
+  }
+}
+
+// --- fallback: plain takt-acp, MCP servers removed --------------------------
+function passthrough() {
+  const SESSION_METHODS = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
+  const target = process.env.TAKT_ACP_COMMAND || "takt-acp";
+  const [command, args] = /\.(?:m|c)?js$/u.test(target) ? [process.execPath, [target]] : [target, []];
+  const child = spawn(command, args, { stdio: ["pipe", "pipe", "inherit"] });
+  child.stdout.on("data", (chunk) => writeToStdout(chunk));
+  const rewrite = (line) => {
+    trace(line);
+    if (!line.includes("mcpServers")) return line;
+    try {
+      const message = JSON.parse(line);
+      if (SESSION_METHODS.has(message?.method) && Array.isArray(message.params?.mcpServers)) {
+        message.params.mcpServers = [];
+        return JSON.stringify(message);
+      }
+    } catch {
+      // Not JSON; pass through.
+    }
+    return line;
+  };
+  let pending = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    pending += chunk;
+    let newline;
+    while ((newline = pending.indexOf("\n")) !== -1) {
+      child.stdin.write(`${rewrite(pending.slice(0, newline))}\n`);
+      pending = pending.slice(newline + 1);
+    }
+  });
+  process.stdin.on("end", () => child.stdin.end());
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
+  child.on("error", (error) => {
+    process.stderr.write(`takt-acp-t3: cannot start ${target}: ${error.message}\n`);
+    process.exit(127);
+  });
+  child.on("exit", (code, signal) => (signal ? process.kill(process.pid, signal) : process.exit(code ?? 0)));
+}
+
+await main();

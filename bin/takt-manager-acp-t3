@@ -1,0 +1,4 @@
+#!/usr/bin/env node
+// TAKT manager conversation (the thread checkout's repository) as an ACP agent; see takt-conversation-acp-t3.mjs.
+import { run } from "./takt-conversation-acp-t3.mjs";
+await run("manager");

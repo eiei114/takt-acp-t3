@@ -1,0 +1,30 @@
+{
+  "name": "takt-acp-t3",
+  "version": "0.1.0",
+  "description": "TAKT (normal conversation, manager, director) as ACP agents for T3 Code, with model and reasoning effort selection.",
+  "type": "module",
+  "license": "MIT",
+  "author": "eiei114",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eiei114/takt-acp-t3.git"
+  },
+  "bin": {
+    "takt-acp-t3": "bin/takt-acp-t3",
+    "takt-manager-acp-t3": "bin/takt-manager-acp-t3",
+    "takt-director-acp-t3": "bin/takt-director-acp-t3"
+  },
+  "files": [
+    "bin/",
+    "lib/"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "yaml": "^2.9.1"
+  }
+}
