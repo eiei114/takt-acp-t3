@@ -28,6 +28,7 @@ import { chatOverride, effortOfResolved, effortSpec, readRoleEffort, ROLE_PROFIL
 import { CLAUDE_MODELS, decodeChoice, effortValues, encodeChoice, opencodeModels, readCodexModels } from "../lib/model-catalog.mjs";
 import { taktDependencyFile } from "../lib/find-executable.mjs";
 import { SAVE_RETRY_DELAY_MS, shouldRetrySave, showsTurnRan } from "../lib/save-retry.mjs";
+import { followConnection } from "../lib/turn-connection.mjs";
 import { withoutClientContext } from "../lib/client-context.mjs";
 import { ACCOUNT_KEEP, CLAUDE_PROVIDERS, chooseClaudeAccount, claudeAccountFiles, currentClaudeAccount, discoverClaudeAccounts } from "../lib/claude-account.mjs";
 
@@ -43,12 +44,17 @@ const PACKAGE_VERSION = (() => {
 const warn = (message) => process.stderr.write(`takt-conversation-acp-t3: ${message}\n`);
 const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
 const READ_WAIT_MS = 10_000;
-const REFRESH_MS = 1_000;
+// Each snapshot read makes the daemon rebuild the conversation view, tool history of every past
+// turn included (a long manager conversation measured 12 MB and 100-200 ms of daemon time per
+// read). Reading it every second from each open thread kept the daemon at about 30% CPU, and a
+// busy daemon that leaves any request unanswered for 5 s makes TAKT drop the connection.
+// Proposals and questions arrive through the snapshot, so a few seconds of delay is fine.
+const REFRESH_MS = 5_000;
 // While a turn runs, its output is pushed; the snapshot is only a fallback, so read it less often.
 // On Windows the daemon's save (write a temp file, rename it over the conversation file) fails
 // with EPERM when a snapshot read has the file open at that moment.
 // (A turn that fails that way before it did anything is sent again: lib/save-retry.mjs.)
-const TURN_REFRESH_MS = 5_000;
+const TURN_REFRESH_MS = 15_000;
 
 const MODULES = {
   ipc: "features/manager/conversationIpcClient.js",
@@ -169,7 +175,8 @@ const TEXT = {
     approvalElsewhere: "承認の質問は TUI（Ctrl+R）で回答してください。",
     skip: "回答せずに閉じました。/questions でもう一度表示できます。",
     registered: (objective, id) => `ゴールを登録しました: ${objective}（${id}）`,
-    disconnected: "daemon との接続が切れました。もう一度送ると再接続します。",
+    disconnected: "daemon との接続が切れたまま戻りませんでした。ターンは daemon で続いているかもしれません。もう一度送ると再接続し、届いた結果を表示します。",
+    reconnecting: "daemon との接続が切れました。ターンは daemon で続いているので、再接続を待っています。",
     cannotOpen: (n) => `${n} の会話を開けませんでした。`,
     stopped: "止めました。",
     nothingRunning: "実行中のターンはありません。",
@@ -278,7 +285,8 @@ const TEXT = {
     approvalElsewhere: "Answer approval questions in the TUI (Ctrl+R).",
     skip: "Closed without answering. /questions shows it again.",
     registered: (objective, id) => `Goal registered: ${objective} (${id})`,
-    disconnected: "Disconnected from the daemon. Send again to reconnect.",
+    disconnected: "The daemon connection did not come back. The turn may still be running there; send again to reconnect and see its result.",
+    reconnecting: "Lost the daemon connection. The turn keeps running in the daemon; waiting to reconnect.",
     cannotOpen: (n) => `Could not open the ${n} conversation.`,
     stopped: "Stopped.",
     nothingRunning: "Nothing is running.",
@@ -1252,11 +1260,19 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
         queued = true;
         await say(session.id, `${t.queued(submitted.queuedMessageCount)}\n\n`);
       }
-      // A result saved before we were listening arrives through the snapshot.
+      // A result saved before we were listening, or while the connection was down, arrives
+      // through the snapshot. TAKT reconnects by itself, so a dropped connection is waited out.
+      const link = { since: null };
       const watch = setInterval(() => {
-        const saved = session.conversation.getSnapshot().items.find((item) => item.kind === "turn_result" && item.operationId === turn.operationId);
+        const snapshot = session.conversation.getSnapshot();
+        const saved = snapshot.items.find((item) => item.kind === "turn_result" && item.operationId === turn.operationId);
         if (saved) turn.finish(saved.result);
-        if (session.conversation.getSnapshot().connection === "disconnected") turn.finish({ kind: "error", message: t.disconnected });
+        const state = followConnection(link, snapshot.connection, Date.now());
+        if (state === "dropped") {
+          warn(`connection dropped during a turn: ${snapshot.error ?? "unknown"}`);
+          void think(session.id, `${t.reconnecting}\n`);
+        }
+        if (state === "lost") turn.finish({ kind: "error", message: t.disconnected });
       }, 500);
       try {
         return { turn, queued, result: await done };
