@@ -60,7 +60,8 @@ const warn = (message) => {
   logWarning(message);
 };
 const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
-const READ_WAIT_MS = 10_000;
+// Reading a long conversation (12 MB) right after connecting can take a while on a busy PC.
+const READ_WAIT_MS = 60_000;
 // Each snapshot read makes the daemon rebuild the conversation view, tool history of every past
 // turn included (a long manager conversation measured 12 MB, 100-200 ms per read). The daemon
 // answers a connection's requests one at a time, and a request left unanswered for 5 s makes
@@ -194,6 +195,7 @@ const TEXT = {
     registered: (objective, id) => `ゴールを登録しました: ${objective}（${id}）`,
     disconnected: "daemon との接続が切れたまま戻りませんでした。ターンは daemon で続いているかもしれません。もう一度送ると再接続し、届いた結果を表示します。",
     reconnecting: "daemon との接続が切れました。ターンは daemon で続いているので、再接続を待っています。",
+    stoppedWaiting: "接続の回復待ちをやめました。ターンは daemon で続いているかもしれません。もう一度送ると再接続し、届いた結果を表示します。",
     cannotOpen: (n) => `${n} の会話を開けませんでした。`,
     stopped: "止めました。",
     nothingRunning: "実行中のターンはありません。",
@@ -304,6 +306,7 @@ const TEXT = {
     registered: (objective, id) => `Goal registered: ${objective} (${id})`,
     disconnected: "The daemon connection did not come back. The turn may still be running there; send again to reconnect and see its result.",
     reconnecting: "Lost the daemon connection. The turn keeps running in the daemon; waiting to reconnect.",
+    stoppedWaiting: "Stopped waiting for the daemon connection. The turn may still be running there; send again to reconnect and see its result.",
     cannotOpen: (n) => `Could not open the ${n} conversation.`,
     stopped: "Stopped.",
     nothingRunning: "Nothing is running.",
@@ -1609,7 +1612,12 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     .onNotification(methods.agent.session.cancel, passThroughParser, async ({ params }) => {
       const session = sessions.get(params.sessionId);
       session?.installing?.kill("SIGTERM");
-      if (session?.turn) await stop(session, false);
+      if (!session?.turn) return;
+      await stop(session, false).catch((error) => warn(`stop failed: ${errorMessage(error)}`));
+      // While the daemon connection is down the stop cannot reach TAKT; do not keep the thread waiting.
+      if (session.turn && session.conversation?.getSnapshot().connection !== "connected") {
+        session.turn.finish({ kind: "notice", message: t.stoppedWaiting });
+      }
     });
 
   const { Readable, Writable } = await import("node:stream");
