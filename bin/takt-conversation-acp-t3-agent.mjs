@@ -62,10 +62,10 @@ const warn = (message) => {
 const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
 const READ_WAIT_MS = 10_000;
 // Each snapshot read makes the daemon rebuild the conversation view, tool history of every past
-// turn included (a long manager conversation measured 12 MB and 100-200 ms of daemon time per
-// read). Reading it every second from each open thread kept the daemon at about 30% CPU, and a
-// busy daemon that leaves any request unanswered for 5 s makes TAKT drop the connection.
-// Proposals and questions arrive through the snapshot, so a few seconds of delay is fine.
+// turn included (a long manager conversation measured 12 MB, 100-200 ms per read). The daemon
+// answers a connection's requests one at a time, and a request left unanswered for 5 s makes
+// TAKT drop the connection, so read no more often than needed. Proposals and questions arrive
+// through the snapshot, so a few seconds of delay is fine.
 const REFRESH_MS = 5_000;
 // While a turn runs, its output is pushed; the snapshot is only a fallback, so read it less often.
 // On Windows the daemon's save (write a temp file, rename it over the conversation file) fails
