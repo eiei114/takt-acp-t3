@@ -18,7 +18,7 @@
 // its protocol may change. `--self-check` reports whether everything loads.
 import { exec, execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,7 +41,24 @@ const PACKAGE_VERSION = (() => {
   }
 })();
 
-const warn = (message) => process.stderr.write(`takt-conversation-acp-t3: ${message}\n`);
+// T3 Code does not keep an agent's stderr, so warnings also go to ~/.takt-acp-t3/agent.log
+// (started over when it passes 1 MB). Best effort.
+function logWarning(message) {
+  try {
+    const dir = process.env.TAKT_ACP_T3_HOME || join(homedir(), ".takt-acp-t3");
+    const file = join(dir, "agent.log");
+    mkdirSync(dir, { recursive: true });
+    const line = `${new Date().toISOString()} ${process.pid} ${message}\n`;
+    if (existsSync(file) && statSync(file).size > 1_000_000) writeFileSync(file, line);
+    else appendFileSync(file, line);
+  } catch {
+    // Logging must never break the agent.
+  }
+}
+const warn = (message) => {
+  process.stderr.write(`takt-conversation-acp-t3: ${message}\n`);
+  logWarning(message);
+};
 const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
 const READ_WAIT_MS = 10_000;
 // Each snapshot read makes the daemon rebuild the conversation view, tool history of every past
