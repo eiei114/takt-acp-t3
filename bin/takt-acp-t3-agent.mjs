@@ -37,6 +37,7 @@ import { pathToFileURL } from "node:url";
 import { SHIMMED } from "./takt-acp-t3-hooks.mjs";
 import { currentLang } from "./lang.mjs";
 import { taktDependencyFile } from "../lib/find-executable.mjs";
+import { withoutClientContext } from "../lib/client-context.mjs";
 
 const DEFAULT_WORKFLOW = "default";
 const MODES = ["assistant", "grill-me"];
@@ -312,16 +313,6 @@ function lastText(blocks) {
     if (block?.type === "text" && block.text.trim() !== "") return block.text.trim();
   }
   return "";
-}
-
-/**
- * Drop context the client sends ahead of the user's words. A client may prepend
- * system instructions as a text block; TAKT reads the joined prompt, so a
- * leading block would hide a slash command and leak into task instructions.
- */
-function withoutClientContext(blocks) {
-  const kept = blocks.filter((block) => !(block?.type === "text" && /^\s*<system_instructions>[\s\S]*<\/system_instructions>\s*$/u.test(block.text)));
-  return kept.length > 0 ? kept : blocks;
 }
 
 function parseCommand(text) {
@@ -1397,7 +1388,11 @@ export async function startAgent({ taktRoot, distUrl, protocolOutput, trace }) {
         outer.announced = true;
         await announce(outerId);
       }
-      const prepared = await convertPrompt(outer, withoutClientContext(params.prompt ?? []));
+      // The client's instructions (T3 Code's <t3_code_instructions>) are not the user's words:
+      // TAKT reads the joined prompt, so they would hide a slash command and leak into tasks.
+      const words = withoutClientContext(params.prompt ?? []);
+      if (words.length === 0) return { stopReason: "end_turn" };
+      const prepared = await convertPrompt(outer, words);
       for (const notice of prepared.notices) await notify(outerId, messageChunk(outer, `${notice}\n\n`, true));
       const command = parseCommand(lastText(prepared.wordsOnly));
       try {

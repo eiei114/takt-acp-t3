@@ -28,6 +28,7 @@ import { chatOverride, effortOfResolved, effortSpec, readRoleEffort, ROLE_PROFIL
 import { CLAUDE_MODELS, decodeChoice, effortValues, encodeChoice, opencodeModels, readCodexModels } from "../lib/model-catalog.mjs";
 import { taktDependencyFile } from "../lib/find-executable.mjs";
 import { SAVE_RETRY_DELAY_MS, shouldRetrySave } from "../lib/save-retry.mjs";
+import { withoutClientContext } from "../lib/client-context.mjs";
 
 /** This package's version, from its package.json (shipped beside bin/). */
 const PACKAGE_VERSION = (() => {
@@ -345,10 +346,13 @@ const TEXT = {
 };
 
 /** A client may prepend a <system_instructions> block; the person's words are the rest. */
+/** The user's words, without the client's instructions (T3 Code's <t3_code_instructions>). */
 function promptText(blocks) {
-  const texts = (blocks ?? []).filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text);
-  const words = texts.filter((text) => !text.trimStart().startsWith("<system_instructions>"));
-  return (words.length > 0 ? words : texts.slice(-1)).join("\n").trim();
+  return withoutClientContext(blocks)
+    .filter((block) => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("\n")
+    .trim();
 }
 
 /** "takt_list_goals {cwd: …}" style title from a tool entry. */
