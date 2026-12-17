@@ -24,6 +24,19 @@ TAKT's conversation overrides carry only a provider and a model, so the effort i
 
 Choosing "Default" puts the previous assistant target back.
 
+## Claude account
+
+When the manager or director runs on Claude (claude / claude-sdk) and more than one Claude Code account is signed in, a **Claude account** option appears. TAKT has no account setting of its own: Claude Code takes the account from `CLAUDE_CONFIG_DIR` (or `~/.claude`) in the daemon's environment. Choosing an account:
+
+- copies `lib/claude-launcher.mjs` to `~/.takt-acp-t3/claude-account/claude.mjs` and writes the account to `state.json` beside it;
+- points `claude_cli_path` in `~/.takt/config.yaml` at that launcher (comments and layout kept, a `.bak.<time>` copy made). TAKT then starts Claude Code through the launcher, which sets `CLAUDE_CONFIG_DIR` and runs the real Claude Code (the previous `claude_cli_path`, or TAKT's managed `claude-sdk`).
+
+The launcher reads `state.json` on every start, so a later switch applies from the next message without restarting the daemon. (The first switch edits `config.yaml`; managers read it every turn, other parts of TAKT may need a daemon restart.) Claude Code keeps conversations per account, so when TAKT resumes one that the other account holds, the launcher copies its newest copy over first and the conversation keeps its context.
+
+The setting is TAKT-wide: everything TAKT runs on its Claude provider uses the account. "TAKT's default" puts the previous `claude_cli_path` back. TAKT's `claude-headless` / `claude-terminal` providers run `claude_cli_path` directly, which cannot start a `.mjs` file on Windows; do not use them while an account is chosen.
+
+Accounts are found in `~/.takt-acp-t3/claude-accounts.json` (`[{ "name": "Work", "configDir": "C:/path" }]`, `configDir` empty for Claude Code's default), `~/.claude-accounts/<name>/`, T3 Code's Claude instances (their home path), and Claude Code's default. Each must be signed in; the same account in two folders is listed once (the first folder found).
+
 ## Windows: "Conversation save rejected: storage"
 
 The TAKT daemon saves a conversation by renaming a temporary file over it, and reads it for snapshots without waiting for saves. On Windows the rename fails (EPERM) when a read has the file open at that moment, and the turn ends with `Conversation save rejected: storage`. To make this rarer, the manager and director agents read the snapshot every 5 seconds instead of every second while a turn runs, and a turn that failed this way before it produced anything (nothing saved, no provider run) is sent again, up to twice.

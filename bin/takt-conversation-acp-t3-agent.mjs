@@ -29,6 +29,7 @@ import { CLAUDE_MODELS, decodeChoice, effortValues, encodeChoice, opencodeModels
 import { taktDependencyFile } from "../lib/find-executable.mjs";
 import { SAVE_RETRY_DELAY_MS, shouldRetrySave } from "../lib/save-retry.mjs";
 import { withoutClientContext } from "../lib/client-context.mjs";
+import { ACCOUNT_KEEP, CLAUDE_PROVIDERS, chooseClaudeAccount, claudeAccountFiles, currentClaudeAccount, discoverClaudeAccounts } from "../lib/claude-account.mjs";
 
 /** This package's version, from its package.json (shipped beside bin/). */
 const PACKAGE_VERSION = (() => {
@@ -64,6 +65,8 @@ const MODULES = {
   managedLoader: "infra/managed-providers/loader.js",
   i18n: "shared/i18n/index.js",
   runtimeSchema: "infra/config/runtime-provider/schema.js",
+  globalConfig: "infra/config/global/index.js",
+  managedPackage: "infra/managed-providers/package.js",
 };
 
 async function loadInternals(taktRoot) {
@@ -117,7 +120,8 @@ const PROVIDER_CHOICES = { director: ["claude", "opencode"], manager: ["claude",
 const DEFAULT_CHOICE = "default";
 // The client picks from a model list: the providers' real models in one "model"
 // option, and each model's efforts (lib/model-catalog.mjs).
-const settingsFile = () => join(process.env.TAKT_ACP_T3_HOME || join(homedir(), ".takt-acp-t3"), "conversation-agents.json");
+const acpHome = () => process.env.TAKT_ACP_T3_HOME || join(homedir(), ".takt-acp-t3");
+const settingsFile = () => join(acpHome(), "conversation-agents.json");
 
 function readSettings() {
   try {
@@ -218,6 +222,14 @@ const TEXT = {
     effortShared: "TAKT にマネージャー専用の設定はないため、この設定は takt の対話モード（assistant）と、専用の設定がないときのディレクターにも効きます。",
     effortNotApplied: (current) => `ただし、このチャットで TAKT が使う effort は ${current ?? "プロバイダの既定"} です（このリポジトリの .takt/runtime.yaml が優先されている可能性があります）。`,
     effortFailed: "effort を変えられませんでした。runtime.yaml は元のままです。",
+    accountLabel: "Claude アカウント",
+    accountDescription: "TAKT の Claude（claude / claude-sdk）が使う Claude Code のアカウント。TAKT 全体の設定です（~/.takt/config.yaml の claude_cli_path）。次のメッセージから効きます。",
+    accountKeep: "TAKT の既定（デーモンの環境のまま）",
+    accountSet: (label, file) => `Claude アカウントを ${label} にしました（${file} の claude_cli_path）。次のメッセージから使います。続きの会話はこのアカウントへ引き継ぎます。`,
+    accountCleared: (file) => `Claude アカウントの指定を外しました（${file}）。TAKT はデーモンの環境のアカウントで動きます。`,
+    accountShared: "TAKT の Claude で動くもの（マネージャー、ディレクター、claude を使うタスク）すべてに効きます。",
+    accountFailed: "Claude アカウントを切り替えられませんでした。config.yaml は元のままです。",
+    accountUnavailable: "TAKT の yaml を読み込めなかったため、ここではアカウントを変えられません。",
     managerNow: (label) => `マネージャー: ${label}`,
     defaultTitle: (label, director) => (director ? "TAKT ディレクター" : `${label} · マネージャー`),
     managerLabel: "マネージャー",
@@ -319,6 +331,14 @@ const TEXT = {
     effortShared: "TAKT has no manager-only setting, so this also applies to takt's conversation mode (assistant) and to the director when it has no setting of its own.",
     effortNotApplied: (current) => `This chat still resolves to ${current ?? "the provider default"} (the repository's own .takt/runtime.yaml may take precedence).`,
     effortFailed: "Could not change the effort. runtime.yaml is unchanged.",
+    accountLabel: "Claude account",
+    accountDescription: "The Claude Code account TAKT's Claude provider (claude / claude-sdk) runs on. TAKT-wide (claude_cli_path in ~/.takt/config.yaml). Applies from the next message.",
+    accountKeep: "TAKT's default (the daemon's environment)",
+    accountSet: (label, file) => `Claude account set to ${label} (claude_cli_path in ${file}). It applies from the next message; ongoing conversations move to this account.`,
+    accountCleared: (file) => `The Claude account is no longer set (${file}). TAKT runs on the daemon's account.`,
+    accountShared: "This applies to everything TAKT runs on Claude (managers, the director, tasks on claude).",
+    accountFailed: "Could not switch the Claude account. config.yaml is unchanged.",
+    accountUnavailable: "TAKT's yaml package could not be loaded, so the account cannot be changed here.",
     managerNow: (label) => `Manager: ${label}`,
     defaultTitle: (label, director) => (director ? "TAKT Director" : `${label} · manager`),
     managerLabel: "Manager",
@@ -533,6 +553,75 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       },
     });
   }
+  // --- Claude account (lib/claude-account.mjs) ----------------------------------------------
+  // TAKT-wide: TAKT's claude_cli_path points at a launcher that sets CLAUDE_CONFIG_DIR.
+  const ACCOUNT_OPTION = "claude_account";
+  const accountFiles = () => claudeAccountFiles(acpHome());
+  const globalConfigFile = () => join(configDirectory ?? modules.paths.getGlobalConfigDir(), "config.yaml");
+  let accountCache = { at: 0, list: [] };
+  function claudeAccounts(force = false) {
+    if (force || Date.now() - accountCache.at > 30_000) {
+      let list = [];
+      try {
+        list = discoverClaudeAccounts({ accountsFile: accountFiles().accounts });
+      } catch (error) {
+        warn(`Claude accounts: ${errorMessage(error)}`);
+      }
+      accountCache = { at: Date.now(), list };
+    }
+    return accountCache.list;
+  }
+  function accountOption(session) {
+    if (!yaml || !CLAUDE_PROVIDERS.has(effectiveProvider(session))) return null;
+    const accounts = claudeAccounts();
+    if (accounts.length < 2) return null;
+    const current = currentClaudeAccount({ yaml, configFile: globalConfigFile(), files: accountFiles(), accounts });
+    const options = [
+      { value: ACCOUNT_KEEP, name: t.accountKeep },
+      ...accounts.map((account) => ({ value: account.id, name: account.label, ...(account.organization ? { description: account.organization } : {}) })),
+    ];
+    if (!options.some((option) => option.value === current.id)) options.push({ value: current.id, name: current.label ?? current.id });
+    return { id: ACCOUNT_OPTION, name: t.accountLabel, description: t.accountDescription, type: "select", currentValue: current.id, options };
+  }
+  async function setAccount(session, value) {
+    if (!yaml) return say(session.id, `${t.accountUnavailable}\n\n`);
+    const accounts = claudeAccounts(true);
+    const account = value === ACCOUNT_KEEP ? null : accounts.find((candidate) => candidate.id === value);
+    if (account === undefined) throw new Error(`Unknown Claude account: ${value}`);
+    const before = currentClaudeAccount({ yaml, configFile: globalConfigFile(), files: accountFiles(), accounts });
+    if (before.id === value) return undefined;
+    let managedCli = null;
+    try {
+      managedCli = (await modules.managedPackage?.inspectManagedProvider?.("claude-sdk"))?.cliPath ?? null;
+    } catch {
+      managedCli = null;
+    }
+    let result;
+    try {
+      result = await chooseClaudeAccount({
+        account,
+        accounts,
+        yaml,
+        configFile: globalConfigFile(),
+        files: accountFiles(),
+        managedCli,
+        verify: async () => {
+          // TAKT must still read config.yaml and accept claude_cli_path; otherwise the old file is put back.
+          modules.globalConfig?.invalidateGlobalConfigCache?.();
+          modules.globalConfig?.resolveClaudeCliPath?.();
+        },
+      });
+    } catch (error) {
+      return say(session.id, `${t.accountFailed}\n\n${errorMessage(error)}\n\n`);
+    }
+    const text = account ? t.accountSet(account.label, result.file) : t.accountCleared(result.file);
+    await say(session.id, `${text}\n\n${t.accountShared}\n\n`);
+    for (const other of sessions.values()) {
+      await notify(other.id, { sessionUpdate: "config_option_update", configOptions: configOptions(other) });
+    }
+    return undefined;
+  }
+
   async function reattach(session) {
     session.conversation?.close();
     session.conversation = null;
@@ -865,7 +954,8 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
 
   function configOptions(session) {
     const effort = effortOption(session);
-    return [...(mode === "manager" ? [managerOption(session)] : []), modelOption(session), ...(effort ? [effort] : [])];
+    const account = accountOption(session);
+    return [...(mode === "manager" ? [managerOption(session)] : []), modelOption(session), ...(effort ? [effort] : []), ...(account ? [account] : [])];
   }
 
 
@@ -1475,6 +1565,10 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       }
       if (params.configId === "model" && typeof params.value === "string") {
         await useChoice(session, params.value);
+        return { configOptions: configOptions(session) };
+      }
+      if (params.configId === ACCOUNT_OPTION && typeof params.value === "string") {
+        await setAccount(session, params.value);
         return { configOptions: configOptions(session) };
       }
       throw new Error(`Unknown config option: ${params.configId}`);
