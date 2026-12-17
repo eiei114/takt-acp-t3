@@ -27,7 +27,7 @@ import { currentLang } from "./lang.mjs";
 import { chatOverride, effortOfResolved, effortSpec, readRoleEffort, ROLE_PROFILE, roleLayerFile, writeRoleEffort } from "../lib/role-effort.mjs";
 import { CLAUDE_MODELS, decodeChoice, effortValues, encodeChoice, opencodeModels, readCodexModels } from "../lib/model-catalog.mjs";
 import { taktDependencyFile } from "../lib/find-executable.mjs";
-import { SAVE_RETRY_DELAY_MS, shouldRetrySave } from "../lib/save-retry.mjs";
+import { SAVE_RETRY_DELAY_MS, shouldRetrySave, showsTurnRan } from "../lib/save-retry.mjs";
 import { withoutClientContext } from "../lib/client-context.mjs";
 import { ACCOUNT_KEEP, CLAUDE_PROVIDERS, chooseClaudeAccount, claudeAccountFiles, currentClaudeAccount, discoverClaudeAccounts } from "../lib/claude-account.mjs";
 
@@ -1151,7 +1151,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     trace(JSON.stringify({ output: output.kind, operationId: output.operationId ?? null }));
     const turn = session.turn;
     const ours = turn && output.operationId !== undefined && output.operationId === turn.operationId;
-    if (ours && output.kind !== "result") turn.ran = true;
+    if (ours && showsTurnRan(output.kind)) turn.ran = true;
     const emit = (text, asThought = false) => {
       if (turn) return asThought ? think(session.id, text) : say(session.id, text);
       session.away.push(text);

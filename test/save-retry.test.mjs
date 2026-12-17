@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SAVE_REJECTED, SAVE_RETRIES, SAVE_RETRY_WINDOW_MS, shouldRetrySave } from "../lib/save-retry.mjs";
+import { SAVE_REJECTED, SAVE_RETRIES, SAVE_RETRY_WINDOW_MS, shouldRetrySave, showsTurnRan } from "../lib/save-retry.mjs";
 
 const rejected = {
   kind: "error",
@@ -30,4 +30,10 @@ test("other failures and results are left alone", () => {
   assert.equal(shouldRetrySave(rateLimit, fresh), false);
   assert.equal(shouldRetrySave({ kind: "reply", message: SAVE_REJECTED }, fresh), false);
   assert.equal(shouldRetrySave(undefined, fresh), false);
+});
+
+test("the echo of our own message does not count as the turn having run", () => {
+  assert.equal(showsTurnRan("user_message"), false);
+  assert.equal(showsTurnRan("result"), false);
+  for (const kind of ["turn_text", "progress", "tool_started", "tool_completed", "reply", "notice"]) assert.equal(showsTurnRan(kind), true);
 });
