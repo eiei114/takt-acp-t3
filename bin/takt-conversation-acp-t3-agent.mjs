@@ -27,6 +27,7 @@ import { currentLang } from "./lang.mjs";
 import { chatOverride, effortOfResolved, effortSpec, readRoleEffort, ROLE_PROFILE, roleLayerFile, writeRoleEffort } from "../lib/role-effort.mjs";
 import { CLAUDE_MODELS, decodeChoice, effortValues, encodeChoice, opencodeModels, readCodexModels } from "../lib/model-catalog.mjs";
 import { taktDependencyFile } from "../lib/find-executable.mjs";
+import { SAVE_RETRY_DELAY_MS, shouldRetrySave } from "../lib/save-retry.mjs";
 
 /** This package's version, from its package.json (shipped beside bin/). */
 const PACKAGE_VERSION = (() => {
@@ -41,6 +42,11 @@ const warn = (message) => process.stderr.write(`takt-conversation-acp-t3: ${mess
 const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
 const READ_WAIT_MS = 10_000;
 const REFRESH_MS = 1_000;
+// While a turn runs, its output is pushed; the snapshot is only a fallback, so read it less often.
+// On Windows the daemon's save (write a temp file, rename it over the conversation file) fails
+// with EPERM when a snapshot read has the file open at that moment.
+// (A turn that fails that way before it did anything is sent again: lib/save-retry.mjs.)
+const TURN_REFRESH_MS = 5_000;
 
 const MODULES = {
   ipc: "features/manager/conversationIpcClient.js",
@@ -143,6 +149,7 @@ const TEXT = {
     pendingProposal: "確認待ちの登録案があります。/proposal で確認できます。",
     pendingQuestions: (n) => `あなた宛ての質問が ${n} 件あります。/questions で回答できます。`,
     queued: (n) => `前の発言の処理を待っています（${n} 件目）。`,
+    saveRetry: "TAKT が会話を保存できなかったので、もう一度送ります。",
     proposalTitle: "ゴールの登録案",
     register: "登録する",
     dismiss: "登録案を取り下げる",
@@ -243,6 +250,7 @@ const TEXT = {
     pendingProposal: "A goal proposal is waiting. Use /proposal to review it.",
     pendingQuestions: (n) => `${n} question(s) are waiting for you. Use /questions to answer.`,
     queued: (n) => `Waiting for earlier messages (position ${n}).`,
+    saveRetry: "TAKT could not save the conversation; sending again.",
     proposalTitle: "Goal proposal",
     register: "Register goal",
     dismiss: "Dismiss proposal",
@@ -1036,7 +1044,10 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     clearInterval(session.timer);
     // The TUIs refresh their snapshot continually; proposals and questions arrive through it.
     session.timer = setInterval(() => {
-      if (conversation.getSnapshot().connection === "connected") void conversation.refresh().catch(() => undefined);
+      if (conversation.getSnapshot().connection !== "connected") return;
+      if (session.turn && Date.now() - (session.refreshedAt ?? 0) < TURN_REFRESH_MS) return;
+      session.refreshedAt = Date.now();
+      void conversation.refresh().catch(() => undefined);
     }, REFRESH_MS);
     session.timer.unref?.();
   }
@@ -1046,6 +1057,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     trace(JSON.stringify({ output: output.kind, operationId: output.operationId ?? null }));
     const turn = session.turn;
     const ours = turn && output.operationId !== undefined && output.operationId === turn.operationId;
+    if (ours && output.kind !== "result") turn.ran = true;
     const emit = (text, asThought = false) => {
       if (turn) return asThought ? think(session.id, text) : say(session.id, text);
       session.away.push(text);
@@ -1105,23 +1117,47 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     return result.message ?? "";
   }
 
-  /** Submit a command and wait for its result. */
+  /**
+   * Submit a command and wait for its result. When TAKT failed to save the conversation before
+   * the turn did anything (nothing was saved and no provider ran), send the command again.
+   */
   async function runOperation(session, command) {
+    for (let attempt = 0; ; attempt += 1) {
+      const startedAt = Date.now();
+      const { result, ran } = await runOnce(session, command);
+      if (!shouldRetrySave(result, { ran, elapsedMs: Date.now() - startedAt, attempt })) return result;
+      warn(`retrying after: ${result.message}`);
+      await think(session.id, `${t.saveRetry}\n`);
+      await new Promise((resolve) => setTimeout(resolve, SAVE_RETRY_DELAY_MS * (attempt + 1)));
+    }
+  }
+
+  async function runOnce(session, command) {
+    const outcome = await runTurn(session, command);
+    // Waiting behind other messages counts as having run: the time says nothing then.
+    return { result: outcome.result, ran: outcome.turn.ran === true || outcome.queued };
+  }
+
+  async function runTurn(session, command) {
     let finish;
     const done = new Promise((resolve) => {
       finish = resolve;
     });
-    const turn = { operationId: null, finish };
+    const turn = { operationId: null, finish, ran: false };
+    let queued = false;
     session.turn = turn;
     try {
       const submitted = await session.conversation.submit(command, (operationId) => {
         turn.operationId = operationId;
         session.sent.add(operationId);
       });
-      if (submitted.kind === "error") return { kind: "error", message: submitted.message };
+      if (submitted.kind === "error") return { turn, queued, result: { kind: "error", message: submitted.message } };
       turn.operationId = submitted.operationId;
       session.sent.add(submitted.operationId);
-      if ((submitted.queuedMessageCount ?? 0) > 1) await say(session.id, `${t.queued(submitted.queuedMessageCount)}\n\n`);
+      if ((submitted.queuedMessageCount ?? 0) > 1) {
+        queued = true;
+        await say(session.id, `${t.queued(submitted.queuedMessageCount)}\n\n`);
+      }
       // A result saved before we were listening arrives through the snapshot.
       const watch = setInterval(() => {
         const saved = session.conversation.getSnapshot().items.find((item) => item.kind === "turn_result" && item.operationId === turn.operationId);
@@ -1129,7 +1165,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
         if (session.conversation.getSnapshot().connection === "disconnected") turn.finish({ kind: "error", message: t.disconnected });
       }, 500);
       try {
-        return await done;
+        return { turn, queued, result: await done };
       } finally {
         clearInterval(watch);
       }

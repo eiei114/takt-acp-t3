@@ -24,6 +24,10 @@ TAKT's conversation overrides carry only a provider and a model, so the effort i
 
 Choosing "Default" puts the previous assistant target back.
 
+## Windows: "Conversation save rejected: storage"
+
+The TAKT daemon saves a conversation by renaming a temporary file over it, and reads it for snapshots without waiting for saves. On Windows the rename fails (EPERM) when a read has the file open at that moment, and the turn ends with `Conversation save rejected: storage`. To make this rarer, the manager and director agents read the snapshot every 5 seconds instead of every second while a turn runs, and a turn that failed this way before it produced anything (nothing saved, no provider run) is sent again, up to twice.
+
 ## Requirements
 
 - Node.js 22 or later
