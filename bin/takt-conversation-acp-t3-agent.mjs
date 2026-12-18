@@ -31,6 +31,7 @@ import { SAVE_RETRY_DELAY_MS, shouldRetrySave, showsTurnRan } from "../lib/save-
 import { followConnection } from "../lib/turn-connection.mjs";
 import { withoutClientContext } from "../lib/client-context.mjs";
 import { deliveredStore, missedResults, newestResult } from "../lib/delivered.mjs";
+import { decideProposal, proposalKey, proposalOf, stillWaiting } from "../lib/proposal.mjs";
 import { ACCOUNT_KEEP, CLAUDE_PROVIDERS, chooseClaudeAccount, claudeAccountFiles, currentClaudeAccount, discoverClaudeAccounts } from "../lib/claude-account.mjs";
 
 /** This package's version, from its package.json (shipped beside bin/). */
@@ -182,9 +183,13 @@ const TEXT = {
     saveRetry: "TAKT が会話を保存できなかったので、もう一度送ります。",
     proposalTitle: "ゴールの登録案",
     register: "登録する",
-    dismiss: "登録案を取り下げる",
+    registerWithIssue: "登録して Issue も作る",
+    discuss: "内容を直す（次のメッセージで伝える）",
+    dismiss: "登録せずに会話に戻る（登録案を取り下げる）",
     later: "あとで決める",
-    proposalHint: "登録すると、担当のマネージャーにゴールが登録されます。",
+    proposalHint: "登録すると、担当のマネージャーにゴールが登録されます。登録せずにほかのメッセージを送ると、この登録案は取り下げられます。",
+    proposalLater: "登録案はそのまま残しています。/proposal でもう一度表示できます。ほかのメッセージを送ると取り下げられます。",
+    proposalDiscuss: "次のメッセージで直したい点を伝えてください。マネージャーがこの登録案を直します。",
     noProposal: "確認待ちの登録案はありません。",
     noQuestions: "あなた宛ての未回答の質問はありません。",
     question: (kind) => `あなた宛ての質問（${kind}）`,
@@ -296,9 +301,13 @@ const TEXT = {
     saveRetry: "TAKT could not save the conversation; sending again.",
     proposalTitle: "Goal proposal",
     register: "Register goal",
-    dismiss: "Dismiss proposal",
+    registerWithIssue: "Register goal and create an issue",
+    discuss: "Change it (say how in the next message)",
+    dismiss: "Return to conversation without registering (dismiss)",
     later: "Decide later",
-    proposalHint: "Registering adds the goal to its manager.",
+    proposalHint: "Registering adds the goal to its manager. Sending any other message without registering dismisses this proposal.",
+    proposalLater: "The proposal is still there; /proposal shows it again. Sending another message dismisses it.",
+    proposalDiscuss: "Say what to change in your next message; the manager revises this proposal.",
     noProposal: "No goal proposal is waiting.",
     noQuestions: "No questions are waiting for you.",
     question: (kind) => `Question for you (${kind})`,
@@ -1384,15 +1393,19 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     return answer;
   }
 
-  async function offerProposal(session, force = false) {
-    const snapshot = session.conversation.getSnapshot();
-    const pending = snapshot.state?.pending;
+  async function offerProposal(session, force = false, refresh = false) {
+    let pending = proposalOf(session.conversation.getSnapshot());
+    // The proposal from /make-goal can reach the snapshot just after the turn's result.
+    if (!pending && refresh) {
+      await session.conversation.refresh().catch(() => undefined);
+      pending = proposalOf(session.conversation.getSnapshot());
+    }
     if (!pending) {
       if (force) await say(session.id, `${t.noProposal}\n`);
       return;
     }
-    if (!force && session.offeredRevision === pending.revision) return;
-    session.offeredRevision = pending.revision;
+    if (!force && session.offeredRevision === proposalKey(pending)) return;
+    session.offeredRevision = proposalKey(pending);
     let text;
     try {
       text = modules.summary?.formatPendingSummary?.(pending, language) ?? JSON.stringify(pending.summary, null, 2);
@@ -1400,15 +1413,37 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       text = JSON.stringify(pending.summary, null, 2);
     }
     const body = `${t.proposalTitle}${paren(pending.repositoryDirectory)}\n\n${text}\n\n${t.proposalHint}`;
-    const choice = await choose(session, t.proposalTitle, body, [t.register, t.dismiss, t.later]);
-    if (choice !== t.register && choice !== t.dismiss) return;
-    const current = session.conversation.getSnapshot().state;
-    const result = await runOperation(session, {
-      kind: choice === t.register ? "approve_summary" : "dismiss_summary",
-      revision: pending.revision,
-      conversationId: current?.conversationId,
-    });
+    // Like the TUI: register, register with a tracking issue, change it in conversation, dismiss.
+    const choices = pending.proposalId ? [t.register, t.registerWithIssue, t.discuss, t.dismiss, t.later] : [t.register, t.dismiss, t.later];
+    const choice = await choose(session, t.proposalTitle, body, choices);
+    if (choice === t.discuss) {
+      session.proposalReference = { proposalId: pending.proposalId, revision: pending.revision };
+      await say(session.id, `${t.proposalDiscuss}\n\n`);
+      return;
+    }
+    if (choice !== t.register && choice !== t.registerWithIssue && choice !== t.dismiss) {
+      if (supportsForm()) await say(session.id, `${t.proposalLater}\n\n`);
+      return;
+    }
+    const conversationId = session.conversation.getSnapshot().state?.conversationId;
+    const result = await runOperation(
+      session,
+      choice === t.dismiss
+        ? decideProposal("dismiss_summary", pending, conversationId)
+        : decideProposal("approve_summary", pending, conversationId, choice === t.registerWithIssue),
+    );
+    session.proposalReference = null;
     await say(session.id, `${resultText(result)}\n\n`);
+  }
+
+  /**
+   * The proposal a message is about, after "change it" was chosen: sent with the message so that
+   * TAKT revises the proposal instead of dismissing it. Only while it is still the one waiting.
+   */
+  function takeProposalReference(session) {
+    const reference = session.proposalReference;
+    session.proposalReference = null;
+    return stillWaiting(reference, session.conversation.getSnapshot());
   }
 
   async function offerQuestions(session, force = false) {
@@ -1526,7 +1561,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
         lines.push(item.kind === "user_message" ? `- **${t.you}:** ${oneLine(item.message, 200)}` : `- **${name}:** ${oneLine(resultText(item.result), 300)}`);
       }
     }
-    if (snapshot.state?.pending) lines.push("", t.pendingProposal);
+    if (proposalOf(snapshot)) lines.push("", t.pendingProposal);
     const questions = questionsOf(snapshot).length;
     if (questions > 0) lines.push("", t.pendingQuestions(questions));
     return lines.join("\n");
@@ -1569,7 +1604,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
           connection: snapshot.connection,
           running: Boolean(snapshot.state?.running),
           queued: snapshot.state?.queuedMessageCount ?? 0,
-          pending: Boolean(snapshot.state?.pending),
+          pending: Boolean(proposalOf(snapshot)),
           questions: questionsOf(snapshot).length,
         })}\n`);
       }
@@ -1673,14 +1708,22 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       }
       // /clear only resets TAKT's conversation: no provider runs, and it is not a request.
       const clearing = text === CLEAR;
+      // A turn that should leave a goal proposal: /make-goal, or a message about one.
+      let expectProposal = false;
       if (text !== "") {
         if (!clearing && !(await ensureProvider(session))) return { stopReason: "end_turn" };
-        const result = await runOperation(session, mode === "manager" && text === MAKE_GOAL ? makeGoalOperation() : { kind: "message", text });
+        const makingGoal = mode === "manager" && text === MAKE_GOAL;
+        const proposalReference = makingGoal || clearing ? undefined : takeProposalReference(session);
+        expectProposal = makingGoal || proposalReference !== undefined;
+        const result = await runOperation(
+          session,
+          makingGoal ? makeGoalOperation() : { kind: "message", text, ...(proposalReference ? { proposalReference } : {}) },
+        );
         if (result.kind === "error") await say(session.id, `${result.message}\n`);
         else await say(session.id, `${resultText(result)}\n`);
       }
       // What the turn produced for a person to decide.
-      await offerProposal(session);
+      await offerProposal(session, false, expectProposal);
       await offerQuestions(session);
       // Replies from elsewhere saved while the daemon connection was down during the turn.
       await showMissed(session);
