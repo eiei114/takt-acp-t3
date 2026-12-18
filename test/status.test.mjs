@@ -68,8 +68,14 @@ test("idle work titles name the work", () => {
   assert.equal(idleStatusTitle({ phase: "failed", kind: "patrol" }, "en"), "The manager stopped a patrol");
 });
 
+test("the director's titles name the director", () => {
+  assert.equal(turnStatusTitle({ phase: "working", label: "推論中" }, "ja", "director"), "ディレクターが対応中: 推論中");
+  assert.equal(turnStatusTitle({ phase: "waiting" }, "en", "director"), "Sent to the director. Waiting for it to start…");
+  assert.equal(idleStatusTitle({ phase: "done", kind: "patrol" }, "en", "director"), "The director finished a patrol");
+});
+
 test("open status titles", () => {
-  assert.equal(openStatusTitle("opening", "ja"), "TAKT マネージャーを起動して接続しています…");
-  assert.equal(openStatusTitle("opened", "ja", 3_200), "TAKT マネージャーに接続しました（3s）");
-  assert.equal(openStatusTitle("failed", "en"), "Could not connect to the TAKT manager");
+  assert.equal(openStatusTitle("opening", "ja", "TAKT Manager"), "TAKT Manager を起動して接続しています…");
+  assert.equal(openStatusTitle("opened", "ja", "TAKT Manager", 3_200), "TAKT Manager に接続しました（3s）");
+  assert.equal(openStatusTitle("failed", "en", "TAKT Director"), "Could not connect to TAKT Director");
 });

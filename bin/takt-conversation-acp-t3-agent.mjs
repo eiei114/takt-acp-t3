@@ -1260,14 +1260,14 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     session.conversation = conversation;
     conversation.onOutput((output) => onOutput(session, output));
     // Connecting starts the daemon when it is not running, and reads the whole conversation.
-    const status = show ? statusItem(session.id, openStatusTitle("opening", lang())) : null;
+    const status = show ? statusItem(session.id, openStatusTitle("opening", lang(), name)) : null;
     const startedAt = Date.now();
     try {
       await conversation.connect();
       await waitForRead(conversation);
-      await status?.end(openStatusTitle("opened", lang(), Date.now() - startedAt));
+      await status?.end(openStatusTitle("opened", lang(), name, Date.now() - startedAt));
     } catch (error) {
-      await status?.end(openStatusTitle("failed", lang()), false);
+      await status?.end(openStatusTitle("failed", lang(), name), false);
       throw error;
     }
     clearInterval(session.timer);
@@ -1388,7 +1388,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     const running = session.conversation?.getSnapshot().state?.running;
     if (running?.operationId === operationId) work.kind = running.kind;
     if (label) work.label = label;
-    const title = idleStatusTitle({ phase: "working", kind: work.kind, label: work.label }, lang());
+    const title = idleStatusTitle({ phase: "working", kind: work.kind, label: work.label }, lang(), mode);
     if (work.item) void work.item.set(title);
     else work.item = statusItem(session.id, title);
   }
@@ -1399,7 +1399,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     session.idleWork.delete(operationId);
     clearInterval(work.beat);
     const ok = result?.kind !== "error";
-    void work.item?.end(idleStatusTitle({ phase: ok ? "done" : "failed", kind: work.kind, elapsedMs: Date.now() - work.startedAt }, lang()), ok);
+    void work.item?.end(idleStatusTitle({ phase: ok ? "done" : "failed", kind: work.kind, elapsedMs: Date.now() - work.startedAt }, lang(), mode), ok);
   }
 
   /** Questions and goal proposals that came with no prompt open: say how to answer them. */
@@ -1467,7 +1467,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       // Where the message stands: behind other work, then what the manager is doing with it.
       const title = () => {
         const phase = turn.active ? { phase: "working" } : turnPhase(session.conversation.getSnapshot(), turn.operationId, submitted.queuedMessageCount);
-        return turnStatusTitle({ ...phase, label: turn.label }, lang());
+        return turnStatusTitle({ ...phase, label: turn.label }, lang(), mode);
       };
       turn.status = statusItem(session.id, title());
       turn.showStatus = () => void turn.status.set(title());
@@ -1493,14 +1493,14 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       try {
         const result = await done;
         const ok = result.kind !== "error";
-        await turn.status.end(turnStatusTitle({ phase: ok ? "done" : "failed", elapsedMs: Date.now() - startedAt }, lang()), ok);
+        await turn.status.end(turnStatusTitle({ phase: ok ? "done" : "failed", elapsedMs: Date.now() - startedAt }, lang(), mode), ok);
         if (!turn.lost && turn.operationId) session.shownOps.add(turn.operationId);
         return { turn, queued, result };
       } finally {
         clearInterval(watch);
       }
     } finally {
-      await turn.status?.end(turnStatusTitle({ phase: "failed", elapsedMs: Date.now() - startedAt }, lang()), false);
+      await turn.status?.end(turnStatusTitle({ phase: "failed", elapsedMs: Date.now() - startedAt }, lang(), mode), false);
       session.turn = null;
     }
   }
