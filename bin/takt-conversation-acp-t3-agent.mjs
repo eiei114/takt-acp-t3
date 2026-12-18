@@ -32,6 +32,15 @@ import { followConnection } from "../lib/turn-connection.mjs";
 import { withoutClientContext } from "../lib/client-context.mjs";
 import { deliveredStore, missedResults, newestResult } from "../lib/delivered.mjs";
 import { decideProposal, proposalKey, proposalOf, stillWaiting } from "../lib/proposal.mjs";
+import {
+  activityLabel,
+  clientTakesUnpromptedReplies,
+  idleStatusTitle,
+  openStatusTitle,
+  turnPhase,
+  turnStatusTitle,
+  UNPROMPTED_REPLIES_META,
+} from "../lib/status.mjs";
 import { ACCOUNT_KEEP, CLAUDE_PROVIDERS, chooseClaudeAccount, claudeAccountFiles, currentClaudeAccount, discoverClaudeAccounts } from "../lib/claude-account.mjs";
 
 /** This package's version, from its package.json (shipped beside bin/). */
@@ -75,6 +84,10 @@ const REFRESH_MS = 5_000;
 // with EPERM when a snapshot read has the file open at that moment.
 // (A turn that fails that way before it did anything is sent again: lib/save-retry.mjs.)
 const TURN_REFRESH_MS = 15_000;
+// Work the manager does with no prompt open is shown again this often while it runs (T3 Code
+// closes a woken thread after 3 s of quiet), and dropped when nothing came for it this long.
+const IDLE_WORK_BEAT_MS = 2_000;
+const IDLE_WORK_STALE_MS = 60_000;
 
 const MODULES = {
   ipc: "features/manager/conversationIpcClient.js",
@@ -93,6 +106,8 @@ const MODULES = {
   runtimeSchema: "infra/config/runtime-provider/schema.js",
   globalConfig: "infra/config/global/index.js",
   managedPackage: "infra/managed-providers/package.js",
+  // The TUI's status line: what the manager is doing (thinking, responding, a tool).
+  statusText: "features/tui/statusText.js",
 };
 
 async function loadInternals(taktRoot) {
@@ -179,7 +194,8 @@ const TEXT = {
     you: "あなた",
     pendingProposal: "確認待ちの登録案があります。/proposal で確認できます。",
     pendingQuestions: (n) => `あなた宛ての質問が ${n} 件あります。/questions で回答できます。`,
-    queued: (n) => `前の発言の処理を待っています（${n} 件目）。`,
+    idleQuestion: (body) => `マネージャーから質問が届きました: ${body}\n/questions を送ると回答フォームを出します。`,
+    idleProposal: "ゴールの登録案が届きました。/proposal を送ると確認できます。",
     saveRetry: "TAKT が会話を保存できなかったので、もう一度送ります。",
     proposalTitle: "ゴールの登録案",
     register: "登録する",
@@ -297,7 +313,8 @@ const TEXT = {
     you: "You",
     pendingProposal: "A goal proposal is waiting. Use /proposal to review it.",
     pendingQuestions: (n) => `${n} question(s) are waiting for you. Use /questions to answer.`,
-    queued: (n) => `Waiting for earlier messages (position ${n}).`,
+    idleQuestion: (body) => `The manager asked you: ${body}\nSend /questions to answer it in a form.`,
+    idleProposal: "A goal proposal arrived. Send /proposal to review it.",
     saveRetry: "TAKT could not save the conversation; sending again.",
     proposalTitle: "Goal proposal",
     register: "Register goal",
@@ -455,6 +472,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
   // The chosen language (bin/lang.mjs, re-read as it changes); TAKT's own language is the fallback.
   const t = new Proxy({}, { get: (_target, key) => TEXT[currentLang(language)][key] });
   const paren = (text) => (currentLang(language) === "ja" ? `（${text}）` : ` (${text})`);
+  const lang = () => currentLang(language);
   const name = mode === "director" ? t.director : t.manager;
 
   let configDirectory = null;
@@ -1023,6 +1041,46 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
   }
   const say = (sessionId, text) => notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
   const think = (sessionId, text) => notify(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
+  // T3 Code shows replies that come with no prompt open (a patrol, a message from the TUI) as
+  // they come; other clients get them with the next prompt (lib/status.mjs). Only once a prompt
+  // has run: the client continues the thread where its last turn was.
+  const pushesIdle = (session) => clientTakesUnpromptedReplies(initializeParams) && session.welcomed;
+
+  /**
+   * A status line in the thread (an ACP tool call): `set` changes its title while it runs, `end`
+   * marks it done or failed. A title that did not change is not sent again.
+   */
+  function statusItem(sessionId, title) {
+    const toolCallId = `takt-status-${randomUUID()}`;
+    let shown = null;
+    let ended = false;
+    const send = (next, status) => {
+      const first = shown === null;
+      shown = next;
+      return notify(
+        sessionId,
+        first ? { sessionUpdate: "tool_call", toolCallId, title: next, kind: "other", status } : { sessionUpdate: "tool_call_update", toolCallId, title: next, status },
+      );
+    };
+    const item = {
+      set(next) {
+        if (ended || next === shown) return undefined;
+        return send(next, "in_progress");
+      },
+      /** Send the title again: the client keeps a woken thread open while updates come. */
+      touch() {
+        if (ended || shown === null) return undefined;
+        return send(shown, "in_progress");
+      },
+      end(next, ok = true) {
+        if (ended) return undefined;
+        ended = true;
+        return send(next, ok ? "completed" : "failed");
+      },
+    };
+    void item.set(title);
+    return item;
+  }
 
   // TAKT's own commands, as `takt manager` completes them, go to the daemon as
   // typed (/make-goal as the TUI sends it, below). /verify is the manager's
@@ -1138,6 +1196,8 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     session.welcomed = false;
     session.offeredRevision = null;
     session.askedQuestions = new Set();
+    session.noticedQuestions = new Set();
+    session.noticedProposal = null;
     await open(session);
     await refreshChoices(session);
     await announceManager(session);
@@ -1178,7 +1238,8 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     return { goalId: null, owner };
   }
 
-  async function open(session) {
+  /** @param {{ show?: boolean }} options show: show starting and connecting as a status line (in a prompt) */
+  async function open(session, { show = false } = {}) {
     if (session.conversation && session.conversation.getSnapshot().connection === "connected") return;
     // Resolved on first use: clients open sessions to probe a provider, and that
     // must not register a manager or start the daemon.
@@ -1198,15 +1259,27 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     const conversation = new ConversationIpcClient(session.assignment, session.sentOverrides);
     session.conversation = conversation;
     conversation.onOutput((output) => onOutput(session, output));
-    await conversation.connect();
-    await waitForRead(conversation);
+    // Connecting starts the daemon when it is not running, and reads the whole conversation.
+    const status = show ? statusItem(session.id, openStatusTitle("opening", lang())) : null;
+    const startedAt = Date.now();
+    try {
+      await conversation.connect();
+      await waitForRead(conversation);
+      await status?.end(openStatusTitle("opened", lang(), Date.now() - startedAt));
+    } catch (error) {
+      await status?.end(openStatusTitle("failed", lang()), false);
+      throw error;
+    }
     clearInterval(session.timer);
     // The TUIs refresh their snapshot continually; proposals and questions arrive through it.
     session.timer = setInterval(() => {
       if (conversation.getSnapshot().connection !== "connected") return;
       if (session.turn && Date.now() - (session.refreshedAt ?? 0) < TURN_REFRESH_MS) return;
       session.refreshedAt = Date.now();
-      void conversation.refresh().catch(() => undefined);
+      void conversation
+        .refresh()
+        .then(() => noticeIdle(session))
+        .catch(() => undefined);
     }, REFRESH_MS);
     session.timer.unref?.();
   }
@@ -1216,13 +1289,25 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     trace(JSON.stringify({ output: output.kind, operationId: output.operationId ?? null }));
     const turn = session.turn;
     const ours = turn && output.operationId !== undefined && output.operationId === turn.operationId;
-    if (ours && showsTurnRan(output.kind)) turn.ran = true;
+    if (ours && showsTurnRan(output.kind)) {
+      turn.ran = true;
+      turn.active = true;
+    }
+    // Shown now, or kept for the next prompt.
+    const live = Boolean(turn) || pushesIdle(session);
+    if (!turn && output.operationId && output.kind !== "result" && output.kind !== "activity") idleWork(session, output.operationId, null);
     const emit = (text, asThought = false) => {
-      if (turn) return asThought ? think(session.id, text) : say(session.id, text);
+      if (live) return asThought ? think(session.id, text) : say(session.id, text);
       session.away.push(text);
       return undefined;
     };
     switch (output.kind) {
+      case "activity": {
+        const label = activityLabel(output.activity, lang(), modules.statusText?.conversationActivityLabel);
+        if (ours) turn.label = label ?? turn.label;
+        else if (!turn) idleWork(session, output.operationId, label);
+        break;
+      }
       case "user_message":
         if (!session.sent.has(output.operationId)) void emit(`${t.other} ${output.message}\n\n`);
         break;
@@ -1267,12 +1352,71 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
         // for the next prompt stays unrecorded until then, so the next agent shows it if this one ends.
         if (ours) turn.finish(output.result);
         else if (!session.shownOps.has(output.operationId)) {
-          (turn ? session.shownOps : session.awayOps).add(output.operationId);
+          (live ? session.shownOps : session.awayOps).add(output.operationId);
+          endIdleWork(session, output.operationId, output.result);
           void emit(`${resultText(output.result)}\n\n`);
+          if (!turn && live) markDelivered(session);
         }
         break;
       default:
         break;
+    }
+    if (ours) turn.showStatus?.();
+  }
+
+  /** Work the manager does with no message from this chat, shown as a status line as it goes. */
+  function idleWork(session, operationId, label) {
+    if (!operationId || session.turn || !pushesIdle(session)) return;
+    let work = session.idleWork.get(operationId);
+    if (!work) {
+      work = { kind: undefined, label: null, startedAt: Date.now(), seenAt: Date.now(), item: null, beat: null };
+      session.idleWork.set(operationId, work);
+      // T3 Code ends a woken thread after 3 s without updates; the work can think longer than that.
+      work.beat = setInterval(() => {
+        if (session.turn || session.prompting) return;
+        const running = session.conversation?.getSnapshot().state?.running;
+        // The result went by unseen (a dropped connection): stop showing the work.
+        if (running?.operationId !== operationId && Date.now() - work.seenAt > IDLE_WORK_STALE_MS) {
+          endIdleWork(session, operationId, null);
+          return;
+        }
+        void work.item?.touch();
+      }, IDLE_WORK_BEAT_MS);
+      work.beat.unref?.();
+    }
+    work.seenAt = Date.now();
+    const running = session.conversation?.getSnapshot().state?.running;
+    if (running?.operationId === operationId) work.kind = running.kind;
+    if (label) work.label = label;
+    const title = idleStatusTitle({ phase: "working", kind: work.kind, label: work.label }, lang());
+    if (work.item) void work.item.set(title);
+    else work.item = statusItem(session.id, title);
+  }
+
+  function endIdleWork(session, operationId, result) {
+    const work = session.idleWork.get(operationId);
+    if (!work) return;
+    session.idleWork.delete(operationId);
+    clearInterval(work.beat);
+    const ok = result?.kind !== "error";
+    void work.item?.end(idleStatusTitle({ phase: ok ? "done" : "failed", kind: work.kind, elapsedMs: Date.now() - work.startedAt }, lang()), ok);
+  }
+
+  /** Questions and goal proposals that came with no prompt open: say how to answer them. */
+  async function noticeIdle(session) {
+    if (session.turn || session.prompting || !pushesIdle(session) || !session.conversation) return;
+    const snapshot = session.conversation.getSnapshot();
+    for (const inquiry of questionsOf(snapshot)) {
+      const id = inquiry.question.id;
+      if (session.askedQuestions.has(id) || session.noticedQuestions.has(id)) continue;
+      session.noticedQuestions.add(id);
+      await say(session.id, `${t.idleQuestion(oneLine(inquiry.question.body, 300))}\n\n`);
+    }
+    const pending = proposalOf(snapshot);
+    const key = pending ? proposalKey(pending) : null;
+    if (key !== null && key !== session.offeredRevision && key !== session.noticedProposal) {
+      session.noticedProposal = key;
+      await say(session.id, `${t.idleProposal}\n\n`);
     }
   }
 
@@ -1307,9 +1451,10 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     const done = new Promise((resolve) => {
       finish = resolve;
     });
-    const turn = { operationId: null, finish, ran: false };
+    const turn = { operationId: null, finish, ran: false, active: false, label: null, status: null, showStatus: null };
     let queued = false;
     session.turn = turn;
+    const startedAt = Date.now();
     try {
       const submitted = await session.conversation.submit(command, (operationId) => {
         turn.operationId = operationId;
@@ -1318,10 +1463,14 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       if (submitted.kind === "error") return { turn, queued, result: { kind: "error", message: submitted.message } };
       turn.operationId = submitted.operationId;
       session.sent.add(submitted.operationId);
-      if ((submitted.queuedMessageCount ?? 0) > 1) {
-        queued = true;
-        await say(session.id, `${t.queued(submitted.queuedMessageCount)}\n\n`);
-      }
+      queued = (submitted.queuedMessageCount ?? 0) > 1;
+      // Where the message stands: behind other work, then what the manager is doing with it.
+      const title = () => {
+        const phase = turn.active ? { phase: "working" } : turnPhase(session.conversation.getSnapshot(), turn.operationId, submitted.queuedMessageCount);
+        return turnStatusTitle({ ...phase, label: turn.label }, lang());
+      };
+      turn.status = statusItem(session.id, title());
+      turn.showStatus = () => void turn.status.set(title());
       // A result saved before we were listening, or while the connection was down, arrives
       // through the snapshot. TAKT reconnects by itself, so a dropped connection is waited out.
       const link = { since: null };
@@ -1339,15 +1488,19 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
           turn.lost = true;
           turn.finish({ kind: "error", message: t.disconnected });
         }
+        turn.showStatus();
       }, 500);
       try {
         const result = await done;
+        const ok = result.kind !== "error";
+        await turn.status.end(turnStatusTitle({ phase: ok ? "done" : "failed", elapsedMs: Date.now() - startedAt }, lang()), ok);
         if (!turn.lost && turn.operationId) session.shownOps.add(turn.operationId);
         return { turn, queued, result };
       } finally {
         clearInterval(watch);
       }
     } finally {
+      await turn.status?.end(turnStatusTitle({ phase: "failed", elapsedMs: Date.now() - startedAt }, lang()), false);
       session.turn = null;
     }
   }
@@ -1640,11 +1793,27 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       awayOps: new Set(),
       askedQuestions: new Set(),
       offeredRevision: null,
+      // Work and questions that came with no prompt open (lib/status.mjs).
+      idleWork: new Map(),
+      noticedQuestions: new Set(),
+      noticedProposal: null,
+      prompting: false,
       welcomed: false,
       provider: readSettings()[mode]?.provider ?? DEFAULT_CHOICE,
     };
     sessions.set(session.id, session);
     return session;
+  }
+
+  async function withPrompt(sessionId, answer) {
+    const session = sessions.get(sessionId);
+    if (!session) throw new Error(`Unknown session: ${sessionId}`);
+    session.prompting = true;
+    try {
+      return await answer(session);
+    } finally {
+      session.prompting = false;
+    }
   }
 
   const passThroughParser = { parse: (value) => value };
@@ -1657,7 +1826,12 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       return {
         protocolVersion: 1,
         agentInfo: { name: mode === "director" ? "takt-director" : "takt-manager", title: name, version: PACKAGE_VERSION },
-        agentCapabilities: { loadSession: false, promptCapabilities: { image: false, audio: false, embeddedContext: false } },
+        agentCapabilities: {
+          loadSession: false,
+          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          // Replies with no prompt open are sent to a client that shows them (lib/status.mjs).
+          ...(clientTakesUnpromptedReplies(params) ? { _meta: UNPROMPTED_REPLIES_META } : {}),
+        },
         authMethods: [],
       };
     })
@@ -1667,9 +1841,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       setTimeout(() => void announceCommands(session.id), 300).unref?.();
       return { sessionId: session.id, configOptions: configOptions(session), models: modelState(session) };
     })
-    .onRequest(methods.agent.session.prompt, passThroughParser, async ({ params }) => {
-      const session = sessions.get(params.sessionId);
-      if (!session) throw new Error(`Unknown session: ${params.sessionId}`);
+    .onRequest(methods.agent.session.prompt, passThroughParser, async ({ params }) => withPrompt(params.sessionId, async (session) => {
       // Choosing the manager comes before attaching to one.
       const early = /^\/manager(?:\s+(\S+))?\s*$/u.exec(promptText(params.prompt));
       if (mode === "manager" && early) {
@@ -1687,7 +1859,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
           session.conversation.close();
           session.conversation = null;
         }
-        await open(session);
+        await open(session, { show: true });
       } catch (error) {
         if (!error?.handled) await say(session.id, `${t.cannotOpen(name)}\n\n${errorMessage(error)}\n`);
         return { stopReason: "end_turn" };
@@ -1729,7 +1901,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       await showMissed(session);
       markDelivered(session);
       return { stopReason: "end_turn" };
-    })
+    }))
     .onRequest(methods.agent.session.setConfigOption, passThroughParser, async ({ params }) => {
       const session = sessions.get(params.sessionId);
       if (!session) throw new Error(`Unknown session: ${params.sessionId}`);

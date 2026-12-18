@@ -37,6 +37,15 @@ The setting is TAKT-wide: everything TAKT runs on its Claude provider uses the a
 
 Accounts are found in `~/.takt-acp-t3/claude-accounts.json` (`[{ "name": "Work", "configDir": "C:/path" }]`, `configDir` empty for Claude Code's default), `~/.claude-accounts/<name>/`, T3 Code's Claude instances (their home path), and Claude Code's default. Each must be signed in; the same account in two folders is listed once (the first folder found).
 
+## Status and replies outside a message
+
+The manager and director agents show what is going on as status lines in the thread:
+
+- while the agent starts or connects to the TAKT daemon (the first message, or after the connection dropped);
+- while the manager handles your message: waiting behind other work (a patrol, a message from the TUI), then what it is doing (TAKT's own status: thinking, writing the reply, a tool), then how long it took.
+
+The manager also replies with no message from the thread: patrols, task results, messages typed in the TUI or Slack, questions for you. A client that says so in `initialize` (`clientCapabilities._meta.t3code.unpromptedReplies: true`, answered the same in `agentCapabilities._meta`) gets these as they come, with a status line while the manager works; T3 Code builds with that support wake the thread for them. Other clients get them with the next message. Questions and goal proposals that come this way are announced; send `/questions` or `/proposal` to answer them in a form.
+
 ## Windows: "Conversation save rejected: storage"
 
 The TAKT daemon saves a conversation by renaming a temporary file over it, and reads it for snapshots without waiting for saves. On Windows the rename fails (EPERM) when a read has the file open at that moment, and the turn ends with `Conversation save rejected: storage`. To make this rarer, the manager and director agents read the snapshot every 5 seconds instead of every second while a turn runs, and a turn that failed this way before it produced anything (nothing saved, no provider run) is sent again, up to twice.
