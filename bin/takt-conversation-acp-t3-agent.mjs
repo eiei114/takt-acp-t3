@@ -30,6 +30,7 @@ import { taktDependencyFile } from "../lib/find-executable.mjs";
 import { SAVE_RETRY_DELAY_MS, shouldRetrySave, showsTurnRan } from "../lib/save-retry.mjs";
 import { followConnection } from "../lib/turn-connection.mjs";
 import { withoutClientContext } from "../lib/client-context.mjs";
+import { deliveredStore, missedResults, newestResult } from "../lib/delivered.mjs";
 import { ACCOUNT_KEEP, CLAUDE_PROVIDERS, chooseClaudeAccount, claudeAccountFiles, currentClaudeAccount, discoverClaudeAccounts } from "../lib/claude-account.mjs";
 
 /** This package's version, from its package.json (shipped beside bin/). */
@@ -201,6 +202,9 @@ const TEXT = {
     nothingRunning: "実行中のターンはありません。",
     status: (s) => `接続: ${s.connection} / 実行中: ${s.running ? "はい" : "いいえ"} / 待ち: ${s.queued} 件 / 登録案: ${s.pending ? "あり" : "なし"} / あなた宛ての質問: ${s.questions} 件`,
     whileAway: "このスレッドの外で届いたメッセージ",
+    missed: "接続が切れていた間に届いた返事（まだ表示していないもの）",
+    missedOlder: (n) => `ほかに古い未表示の返事が ${n} 件あります（TUI で読めます）。`,
+    answering: "あなたのメッセージ",
     other: "（ほかの画面から）",
     formsUnavailable: "この画面ではフォームを表示できないため、ターミナルの TUI か Slack で確認してください。",
     providerDefault: (p) => `既定（runtime.yaml の対話用設定: ${p ?? "未設定"}）`,
@@ -312,6 +316,9 @@ const TEXT = {
     nothingRunning: "Nothing is running.",
     status: (s) => `connection: ${s.connection} / running: ${s.running ? "yes" : "no"} / queued: ${s.queued} / proposal: ${s.pending ? "yes" : "no"} / questions: ${s.questions}`,
     whileAway: "Received outside this thread",
+    missed: "Replies that arrived while disconnected (not shown yet)",
+    missedOlder: (n) => `${n} older unshown repl${n === 1 ? "y" : "ies"} (readable in the TUI).`,
+    answering: "Your message",
     other: "(from another client)",
     formsUnavailable: "This client cannot show forms; use the TUI or Slack.",
     providerDefault: (p) => `Default (runtime.yaml assistant: ${p ?? "not set"})`,
@@ -990,6 +997,10 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
   let client = null;
   let initializeParams = { protocolVersion: 1, clientCapabilities: {} };
   const sessions = new Map();
+  // Manager replies the chats have shown, so that one lost with an agent process is shown by the next.
+  const delivered = deliveredStore(join(acpHome(), "delivered.json"));
+  /** How many missed replies are shown in full; older ones are only counted. */
+  const MISSED_SHOWN = 5;
   const supportsForm = () => initializeParams.clientCapabilities?.elicitation?.form != null;
   const accepted = (response) => (CreateElicitationResponse?.isAccept ? CreateElicitationResponse.isAccept(response) : response?.action === "accept");
 
@@ -1134,11 +1145,28 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     return conversation.getSnapshot();
   }
 
-  /** Pending questions routed to a person, from the snapshot. */
+  /**
+   * Pending questions routed to a person, from the snapshot: questions about a goal, and questions
+   * the manager asked on its own (goalId null, with the repository or workspace as owner).
+   */
   function questionsOf(snapshot) {
-    return snapshot.items
-      .filter((item) => item.kind === "inquiry" && item.inquiry.target.goalId !== null)
-      .map((item) => item.inquiry);
+    return snapshot.items.filter((item) => item.kind === "inquiry").map((item) => item.inquiry);
+  }
+
+  /** Where a question is about, for its form. */
+  function questionPlace(target) {
+    if (target.goalId !== null) return target.repositoryDirectory;
+    return target.owner?.kind === "workspace" ? target.owner.workspaceId : (target.owner?.repositoryDirectory ?? "");
+  }
+
+  /** The target an answer_question command takes: only the fields its schema allows. */
+  function answerTarget(target) {
+    if (target.goalId !== null) return { goalId: target.goalId, repositoryDirectory: target.repositoryDirectory };
+    const owner =
+      target.owner?.kind === "workspace"
+        ? { kind: "workspace", workspaceId: target.owner.workspaceId }
+        : { kind: "repository", repositoryDirectory: target.owner?.repositoryDirectory };
+    return { goalId: null, owner };
   }
 
   async function open(session) {
@@ -1226,8 +1254,13 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
         }
         break;
       case "result":
+        // A result shown here is recorded, so that it is not shown again as missed; one that waits
+        // for the next prompt stays unrecorded until then, so the next agent shows it if this one ends.
         if (ours) turn.finish(output.result);
-        else void emit(`${resultText(output.result)}\n\n`);
+        else if (!session.shownOps.has(output.operationId)) {
+          (turn ? session.shownOps : session.awayOps).add(output.operationId);
+          void emit(`${resultText(output.result)}\n\n`);
+        }
         break;
       default:
         break;
@@ -1292,10 +1325,16 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
           warn(`connection dropped during a turn: ${snapshot.error ?? "unknown"}`);
           void think(session.id, `${t.reconnecting}\n`);
         }
-        if (state === "lost") turn.finish({ kind: "error", message: t.disconnected });
+        if (state === "lost" && !saved) {
+          // The reply may still come; the next prompt shows it as missed.
+          turn.lost = true;
+          turn.finish({ kind: "error", message: t.disconnected });
+        }
       }, 500);
       try {
-        return { turn, queued, result: await done };
+        const result = await done;
+        if (!turn.lost && turn.operationId) session.shownOps.add(turn.operationId);
+        return { turn, queued, result };
       } finally {
         clearInterval(watch);
       }
@@ -1383,7 +1422,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       session.askedQuestions.add(inquiry.question.id);
       const { target, question } = inquiry;
       const kind = question.kind ?? "question";
-      const body = [`${inquiry.objective ?? ""}`, `${target.repositoryDirectory}`, "", question.body].join("\n").trim();
+      const body = [`${inquiry.objective ?? ""}`, questionPlace(target), "", question.body].join("\n").trim();
       if (kind === "approval") {
         await say(session.id, `${t.question(kind)}: ${oneLine(question.body, 200)}\n${t.approvalElsewhere}\n\n`);
         continue;
@@ -1398,7 +1437,7 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       const answer = kind === "operation_request" ? { report: picked === t.done ? "completed" : "unable", text: "" } : { text: picked };
       const result = await runOperation(session, {
         kind: "answer_question",
-        target: { goalId: target.goalId, repositoryDirectory: target.repositoryDirectory },
+        target: answerTarget(target),
         questionId: question.id,
         answer,
       });
@@ -1409,7 +1448,61 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
   async function flushAway(session) {
     if (session.away.length === 0) return;
     const lines = session.away.splice(0);
+    for (const operationId of session.awayOps) session.shownOps.add(operationId);
+    session.awayOps.clear();
     await say(session.id, `**${t.whileAway}**\n\n${lines.join("")}\n`);
+  }
+
+  /** The key of this chat's manager conversation in the delivered marks. */
+  function deliveryKey(session) {
+    if (!session.assignment) return null;
+    return session.assignment.kind === "daemon" ? "director" : keyOf(session.assignment);
+  }
+
+  /**
+   * Show the replies saved in the conversation that no chat has shown: those that came while no
+   * agent was attached, or while the daemon connection was down. The first time a conversation
+   * is seen, everything in it counts as shown.
+   */
+  async function showMissed(session) {
+    const key = deliveryKey(session);
+    if (!key || !session.conversation) return;
+    const items = session.conversation.getSnapshot().items;
+    const mark = delivered.get(key);
+    if (mark === null) {
+      const newest = newestResult(items);
+      if (newest !== null) delivered.mark(key, newest);
+      return;
+    }
+    const missed = missedResults(items, mark).filter(
+      ({ item }) => !session.shownOps.has(item.operationId) && !session.awayOps.has(item.operationId) && session.turn?.operationId !== item.operationId,
+    );
+    if (missed.length === 0) return;
+    for (const { item } of missed) session.shownOps.add(item.operationId);
+    const shown = missed.filter(({ item }) => resultText(item.result).trim() !== "");
+    if (shown.length === 0) return;
+    const recent = shown.slice(-MISSED_SHOWN);
+    const parts = [`**${t.missed}**`, ""];
+    if (shown.length > recent.length) parts.push(t.missedOlder(shown.length - recent.length), "");
+    for (const { item, question } of recent) {
+      if (question) parts.push(`> **${t.answering}:** ${oneLine(question, 200)}`, "");
+      parts.push(resultText(item.result), "", "---", "");
+    }
+    await say(session.id, `${parts.join("\n")}\n`);
+  }
+
+  /** Raise the mark over the replies this chat has shown, up to the first one it has not. */
+  function markDelivered(session) {
+    const key = deliveryKey(session);
+    if (!key || !session.conversation) return;
+    const mark = delivered.get(key);
+    if (mark === null) return;
+    let next = mark;
+    for (const { item } of missedResults(session.conversation.getSnapshot().items, mark)) {
+      if (!session.shownOps.has(item.operationId)) break;
+      next = item.acceptedSequence;
+    }
+    if (next > mark) delivered.mark(key, next);
   }
 
   async function welcome(session) {
@@ -1420,7 +1513,13 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
     const model = session.provider === DEFAULT_CHOICE ? null : modelOf(session.provider);
     const lines = [t.connected(name), "", `${t.providerNow(`${provider ?? "?"}${model ? ` · ${model}` : ""}`)}${runnable ? "" : t.providerNotReady}`];
     if (mode === "manager") lines.push("", t.managerNow((await describeCurrent(session)) ?? "?"));
-    const history = snapshot.items.filter((item) => item.kind === "user_message" || item.kind === "turn_result").slice(-6);
+    // Replies past the delivered mark are shown in full right after this, as missed.
+    const key = deliveryKey(session);
+    const mark = key ? delivered.get(key) : null;
+    const history = snapshot.items
+      .filter((item) => item.kind === "user_message" || item.kind === "turn_result")
+      .filter((item) => mark === null || !Number.isInteger(item.acceptedSequence) || item.acceptedSequence <= mark)
+      .slice(-6);
     if (history.length > 0) {
       lines.push("", `**${t.recent}**`, "");
       for (const item of history) {
@@ -1502,6 +1601,8 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       sent: new Set(),
       notices: new Set(),
       away: [],
+      shownOps: new Set(),
+      awayOps: new Set(),
       askedQuestions: new Set(),
       offeredRevision: null,
       welcomed: false,
@@ -1561,10 +1662,13 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
         await say(session.id, `${await welcome(session)}\n\n---\n\n`);
       }
       await flushAway(session);
+      await showMissed(session);
+      markDelivered(session);
       const text = promptText(params.prompt);
       const slash = /^\/([a-z]+)(?:\s+(\S+))?\s*$/u.exec(text);
       if (slash && LOCAL_COMMANDS.includes(slash[1])) {
         await command(session, slash[1], slash[2]);
+        markDelivered(session);
         return { stopReason: "end_turn" };
       }
       // /clear only resets TAKT's conversation: no provider runs, and it is not a request.
@@ -1578,6 +1682,9 @@ export async function startConversationAgent({ mode, taktRoot, protocolOutput, t
       // What the turn produced for a person to decide.
       await offerProposal(session);
       await offerQuestions(session);
+      // Replies from elsewhere saved while the daemon connection was down during the turn.
+      await showMissed(session);
+      markDelivered(session);
       return { stopReason: "end_turn" };
     })
     .onRequest(methods.agent.session.setConfigOption, passThroughParser, async ({ params }) => {
